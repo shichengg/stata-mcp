@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-Stata MCP Server - 通过 Stata Automation COM 控制已打开的 Stata GUI
+Stata MCP Server - 默认控制持久 Stata GUI，可选独立隐藏批处理任务。
 用法：python stata_mcp.py
 """
 
@@ -21,6 +21,8 @@ from pathlib import Path
 from mcp.server import Server
 from mcp.server.stdio import stdio_server
 from mcp.types import Tool, TextContent
+
+from .batch import BatchManager
 
 try:
     import msvcrt
@@ -204,9 +206,10 @@ async def list_tools():
         Tool(
             name="stata_run_dofile",
             description=(
-                "在 Stata GUI 中运行一个 do 文件。该工具以 session_id 表示一个复现任务/同一个 Stata GUI；"
-                "同一任务的原始 do、检查 do、续跑 do 应使用同一个 session_id。每次调用都会覆盖该 session 在"
-                "项目 .stata-mcp/cache/ 下的最新运行 text log，并自动返回日志内容；不会修改用户原始 do 文件。"
+                "默认在持久 Stata GUI 中运行 do 文件，session_id 表示同一 GUI；原始、检查和续跑 do 可复用该 session。"
+                "GUI 每次覆盖 session 最新 text log 并返回输出。选择 execution_mode='batch_hidden' 则提交独立隐藏批处理，"
+                "立即返回 task_id，用 stata_task 查询或显式停止；同组新任务启动并登记后清理旧终态日志。"
+                "不继承 GUI 内存，不切换最近 GUI，不修改原始 do。"
             ),
             inputSchema={
                 "type": "object",
@@ -217,21 +220,49 @@ async def list_tools():
                     },
                     "session_id": {
                         "type": "string",
-                        "description": "可选；同一复现任务固定使用同一个 session_id。不传时兼容旧行为：用 do 文件路径作为 session key"
+                        "description": "GUI：同一复现任务固定使用同一 session_id；隐藏批处理：仅作任务分组标签，不提供内存续接"
+                    },
+                    "execution_mode": {
+                        "type": "string",
+                        "enum": ["gui", "batch_hidden"],
+                        "default": "gui",
+                        "description": "默认 gui；batch_hidden 使用 STATA_EXE 独立运行并立即返回任务 ID"
                     },
                     "role": {
                         "type": "string",
-                        "description": "该 do 在 session 中的角色：entry/source/auxiliary，默认 entry",
+                        "description": "GUI 中的 do 角色：entry/source/auxiliary，默认 entry；batch_hidden 忽略此参数",
                         "enum": ["entry", "source", "auxiliary"]
                     },
                     "log_mode": {
                         "type": "string",
-                        "description": "兼容参数；1.1 版始终使用 replace 覆盖 session 最新运行日志",
+                        "description": "兼容参数；GUI 始终 replace 最新日志；batch_hidden 忽略此参数，每任务独立日志",
                         "enum": ["replace", "append"]
                     }
                 },
                 "required": ["path"]
             }
+        ),
+        Tool(
+            name="stata_task",
+            description=(
+                "查询独立隐藏批处理任务、读取部分或最终日志，或显式停止指定任务。"
+                "不连接或关闭 GUI。服务重启后可传 project_path 查询历史记录；未知归属的进程不可停止。"
+            ),
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["list", "status", "stop"],
+                        "default": "list",
+                    },
+                    "task_id": {"type": "string", "description": "status/stop 必填的任务 ID"},
+                    "project_path": {
+                        "type": "string",
+                        "description": "可选；源 do 所在目录，用于定位项目历史任务记录",
+                    },
+                },
+            },
         ),
         Tool(
             name="stata_session",
@@ -419,10 +450,40 @@ async def call_tool(name: str, arguments: dict):
             path = _normalize_path_arg(arguments.get("path", ""))
             if not Path(path).is_file():
                 return [TextContent(type="text", text=f"❌ do 文件不存在或不是文件：{path}")]
+            execution_mode = arguments.get("execution_mode", "gui")
+            if execution_mode not in {"gui", "batch_hidden"}:
+                return [TextContent(type="text", text="❌ execution_mode 仅支持 gui 或 batch_hidden")]
             session_id = arguments.get("session_id", "")
             role = arguments.get("role", "entry")
             log_mode = arguments.get("log_mode", "replace")
-            output = await loop.run_in_executor(None, lambda: _run_dofile_session(path, session_id, role, log_mode))
+            if execution_mode == "batch_hidden":
+                record = await loop.run_in_executor(
+                    None,
+                    lambda: BATCH_MANAGER.submit(Path(path).resolve(), STATA_EXE, session_id),
+                )
+                output = _format_batch_task(record)
+            else:
+                output = await loop.run_in_executor(
+                    None,
+                    lambda: _run_dofile_session(path, session_id, role, log_mode),
+                )
+            return [TextContent(type="text", text=output)]
+
+        elif name == "stata_task":
+            action = arguments.get("action", "list")
+            task_id = arguments.get("task_id", "")
+            project_path = arguments.get("project_path", "")
+            if project_path:
+                project_path = _normalize_path_arg(project_path)
+            records = await loop.run_in_executor(
+                None,
+                lambda: BATCH_MANAGER.task(action, task_id, project_path),
+            )
+            if isinstance(records, list):
+                output = "\n\n".join(_format_batch_task(record, include_log=False) for record in records)
+                output = output or "暂无隐藏批处理任务"
+            else:
+                output = _format_batch_task(records)
             return [TextContent(type="text", text=output)]
 
         elif name == "stata_session":
@@ -600,6 +661,64 @@ def _save_task_registry(registry_path: Path, registry: dict) -> None:
         finally:
             temp_path.unlink(missing_ok=True)
         KNOWN_REGISTRY_PATHS.add(str(registry_path))
+
+
+# ==========================================
+# 独立批处理任务的持久化与结果展示
+# ==========================================
+
+def _load_batch_tasks(registry_path: Path) -> dict:
+    """读取批处理记录，损坏的注册表必须报错，不能作为空表覆盖。"""
+    if not registry_path.exists():
+        return {}
+    data = json.loads(registry_path.read_text(encoding="utf-8"))
+    if not isinstance(data, dict):
+        raise ValueError(f"任务注册表格式错误：{registry_path}")
+    if not isinstance(data.get("tasks", {}), dict) or not isinstance(data.get("sessions", {}), dict):
+        raise ValueError(f"任务注册表格式错误：{registry_path}")
+    return data.get("tasks", {})
+
+
+def _persist_batch_task(registry_path: Path, record: dict) -> None:
+    """在同一事务中更新单个批处理任务，保留已有 GUI 会话及其他任务。"""
+    with _registry_transaction(registry_path):
+        # 批处理不能沿用 GUI 的“损坏时视为空表”策略，以免覆盖旧记录。
+        _load_batch_tasks(registry_path)
+        registry = _load_task_registry(registry_path)
+        registry.setdefault("tasks", {})[record["task_id"]] = dict(record)
+        _save_task_registry(registry_path, registry)
+
+
+BATCH_MANAGER = BatchManager(persist=_persist_batch_task, load=_load_batch_tasks)
+
+
+def _format_batch_task(record: dict, include_log: bool = True) -> str:
+    """展示任务真实状态，并将运行中日志明确标记为部分输出。"""
+    fields = [
+        "=== Stata batch_hidden ===",
+        json.dumps(record, ensure_ascii=False, indent=2),
+        "独立批处理不继承 GUI 内存；用 stata_task 查询，不要因等待而重复提交。",
+    ]
+    if record.get("artifacts_cleaned"):
+        fields.append(
+            "旧日志及包装文件已由同组后续任务替换清理；原执行状态仍保留。"
+            f"替代任务：{record.get('replaced_by_task_id', '')}"
+        )
+        return "\n".join(fields)
+    log_value = record.get("log_path")
+    if include_log and log_value:
+        log_path = Path(log_value)
+        if log_path.is_file():
+            content = log_path.read_text(encoding="utf-8", errors="replace")
+            visible, truncated = _truncate_output(content)
+            partial = record.get("status") in {"running", "stopping"}
+            fields.append("=== Stata output (partial) ===" if partial else "=== Stata output ===")
+            if truncated:
+                fields.append(f"output_truncated: true；完整日志：{log_path}")
+            fields.append(visible)
+        else:
+            fields.append("日志尚未生成或不可用；不能据此认定任务成功。")
+    return "\n".join(fields)
 
 
 def _session_key_for_dofile(path: Path, session_id: str) -> str:

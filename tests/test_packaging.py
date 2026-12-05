@@ -8,7 +8,7 @@ def test_pyproject_release_contract():
     data = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
     project = data["project"]
     assert project["name"] == "stata-gui-mcp"
-    assert project["version"] == "1.1.0"
+    assert project["version"] == "1.2.0"
     assert project["license"] == "MIT"
     assert project["scripts"]["stata-gui-mcp"] == "stata_mcp.server:main"
     assert "mcp>=1,<2" in project["dependencies"]

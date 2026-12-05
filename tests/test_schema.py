@@ -72,12 +72,14 @@ def test_schema_uses_named_log_without_closing_all(monkeypatch, tmp_path):
     assert "list in 1/20, abbreviate(20)" in commands
 
 
-def test_tool_list_keeps_all_twelve_names():
+def test_tool_list_keeps_existing_names_and_adds_task_query():
+    """保留现有工具，并增加独立批处理任务查询工具。"""
     tools = asyncio.run(server.list_tools())
     names = {tool.name for tool in tools}
     assert names == {
         "stata_run",
         "stata_run_dofile",
+        "stata_task",
         "stata_session",
         "stata_write_dofile",
         "stata_append_dofile",
