@@ -1,8 +1,8 @@
 # Stata GUI MCP
 
-通过 Windows Stata Automation COM，让 Claude Code、Codex、OpenCode、Claude Desktop、Cursor 和 VS Code 控制**可见的 Stata GUI**，并把每次执行的真实 text log 自动返回给 AI。
+通过 Windows Stata Automation COM，让 Claude Code、Codex、OpenCode、Claude Desktop、Cursor 和 VS Code 默认控制**可见的 Stata GUI**，并返回真实 text log；也可选择独立的**隐藏批处理任务**。
 
-A Windows MCP server that controls a **visible Stata GUI** through Stata Automation COM and automatically returns the real Stata text log for every execution.
+A Windows MCP server that defaults to a **visible Stata GUI** through Stata Automation COM, with real text-log output and optional independent **hidden batch tasks**.
 
 **[中文](#中文) | [English](#english)**
 
@@ -34,7 +34,7 @@ A Windows MCP server that controls a **visible Stata GUI** through Stata Automat
 | Python | 3.10–3.13 |
 | MCP 传输 | 本地 stdio |
 
-本项目当前**不支持 macOS/Linux**，也不使用 PyStata、Stata CLI 或 batch 后端。pip 包只包含 MCP Python 代码，不包含 Stata 软件、许可证或第三方 ado 包。
+本项目当前**不支持 macOS/Linux**，也不使用 PyStata。GUI 模式需要注册 COM；可选的 Windows 隐藏批处理模式使用独立 Stata 进程，需要设置 `STATA_EXE`，不依赖 COM。pip 包只包含 MCP Python 代码，不包含 Stata 软件、许可证或第三方 ado 包。
 
 ## 安装
 
@@ -360,7 +360,8 @@ label dir
 | 工具 | 用途 |
 |---|---|
 | `stata_run` | 在最近 session 中将若干行代码作为一个代码块执行，覆盖并返回最新运行日志 |
-| `stata_run_dofile` | 在指定 session 中运行完整 do 文件，覆盖并返回最新运行日志 |
+| `stata_run_dofile` | 默认在 GUI session 运行并返回日志；`batch_hidden` 提交独立隐藏任务 |
+| `stata_task` | `list`、`status` 或显式 `stop` 隐藏任务，不操作 GUI |
 | `stata_session` | `list`、`get`、`destroy` 或 `set_recent` session |
 | `stata_write_dofile` | 写入 do 文件；相对名称写到项目 `.stata-mcp/dofiles/` |
 | `stata_read_dofile` | 读取 do 文件 |
@@ -372,7 +373,37 @@ label dir
 | `stata_get_data_schema` | 通过独立 schema 日志返回结构、缺失摘要和样本 |
 | `stata_status` | 显示 COM、内存 session 和项目 registry 状态 |
 
-`stata_run_dofile` 仍接受旧版 `log_mode` 参数以保持客户端兼容，但 1.1 版始终使用 `replace`，保证每个 session 只保留最近一次运行输出。
+`stata_run_dofile` 仍接受旧版 `log_mode` 参数以保持客户端兼容；GUI 始终使用 `replace`，每个 session 只保留最近一次运行输出。隐藏批处理不使用 `role` 和 `log_mode`；同组新任务成功启动并登记后，清理已明确结束的旧任务日志，只保留最近一次的运行产物。
+
+### 可选隐藏批处理
+
+在 MCP 服务的 `env` 中设置实际 Stata 路径，例如：
+
+```json
+{"STATA_EXE": "D:/stata18/StataMP-64.exe"}
+```
+
+默认调用不变；需要后台独立运行时明确选择：
+
+```text
+stata_run_dofile(path="D:/project/analysis.do", execution_mode="gui", session_id="main")
+stata_run_dofile(path="D:/project/analysis.do", execution_mode="batch_hidden", session_id="overnight")
+stata_task(action="status", task_id="返回的任务ID")
+stata_task(action="list")
+stata_task(action="stop", task_id="明确需要停止的任务ID")
+```
+
+- 隐藏模式立即返回任务 ID，不等待回归完成。用 `stata_task` 查看状态、部分日志或最终结果，不要因为尚未完成而重复提交。同项目同分组仍有活动任务时返回原任务；未传分组时按源 do 路径分组。
+- 使用 Windows `/e` 避免批处理完成确认框，并请求隐藏启动窗口；用户 do 主动打开的窗口、对话框或外部程序不保证隐藏。[Stata 官方批处理说明](https://www.stata.com/support/faqs/windows/batch-mode/)
+- 不继承 GUI 的数据、宏、矩阵或估计结果，不切换最近 GUI，也不关闭已有窗口。批处理完成后不能用 `stata_run` 或结果查询接口接续其内存，需在 do 中保存数据和结果文件。
+- 源 do 不变，工作目录为源 do 所在目录。运行时仍用唯一的 `.stata-mcp/cache/tasks/<task_id>/` 目录，防止新旧任务串读日志；同组新运行成功启动并登记后，自动清理旧 `succeeded`、`failed`、`stopped` 任务的日志、包装 do 和完成记录。未传 `session_id` 时，同一源 do 为一组。
+- 不清理其他组、运行中或 `unknown` 任务；无效提交或启动失败也保留旧结果。清理失败会返回 `cleanup_warnings`，不会误报已删除。不递归删除目录，也不删除用户额外保存的数据和结果文件。
+- 注册表 `task_registry.json` 的 `tasks` 与 GUI 的 `sessions` 分开，历史状态元数据仍保留。查询旧 task_id 会提示日志已由后续任务替换清理，不会返回新任务输出。需要永久保存的结果应由源 do 写到用户指定的结果文件。
+- 状态包括 `running`、`stopping`、`succeeded`、`failed`、`stopped` 和 `unknown`。只有正常退出且完成记录明确成功才报告成功；提前退出或收尾记录缺失可能显示 `unknown`。
+- 只有明确 `stop` 才停止本服务持有的对应子进程；等待或客户端断开不会自动终止任务。停止不回滚已写出的文件，也不结束 GUI 或任意同名进程。
+- 服务重启后，可用 `stata_task(action="status", task_id="...", project_path="D:/project")` 读取历史记录。无法确认归属的运行记录显示 `unknown`，不根据旧 PID 停止或自动重跑。同组提交也会返回旧任务的 `unknown`，不会启动新进程；请人工确认旧任务已结束后，再用新的 `session_id` 提交。
+- 独立进程不是沙箱，也不会隔离脚本指定的输出文件；并行任务请使用不同输出路径。`stata_read_log(path="返回的日志路径")` 可读取完整任务日志。
+
 
 ## 与其他 Stata MCP 的比较
 
@@ -390,7 +421,7 @@ label dir
 | 主要平台 | Windows | 跨平台 CLI 场景，具体支持见上游 | PyStata 支持的平台，具体支持见上游 |
 | 更适合 | 希望看见、核查并手工继续 Stata | 自动化、批处理和服务器工作流 | 无 GUI 持久会话与深度 IDE 集成 |
 
-本项目的主要优势是**可见 GUI + 人工接管 + AI 自动读取真实日志**。如果目标是 Linux 服务器、纯批处理或不显示 GUI，应选择 CLI/PyStata 类型方案。
+本项目的主要优势仍是**可见 GUI + 人工接管 + AI 自动读取真实日志**，并提供可选的 Windows 隐藏批处理。Linux 服务器或跨平台工作流需选择支持对应平台的方案。
 
 ## 环境变量
 
@@ -399,7 +430,7 @@ label dir
 | 变量 | 默认值 | 用途 |
 |---|---|---|
 | `STATA_COM_PROG_ID` | `stata.StataOLEApp` | 非标准 COM ProgID |
-| `STATA_EXE` | 未设置 | 特殊安装位置需要显式预启动 Stata 时的可执行文件路径；MCP 只保留一个存活的预启动进程，退出后会按需重启，Automation 会话仍由 COM ProgID 建立 |
+| `STATA_EXE` | 未设置 | 隐藏批处理必填的 Stata 可执行文件路径；GUI 模式也沿用其显式预启动功能，COM 会话仍由 ProgID 建立 |
 | `STATA_MCP_MAX_OUTPUT_CHARS` | `200000` | 自动返回给 AI 的日志字符上限 |
 | `STATA_MCP_DIR` | 安装包根目录 | 仅用于状态诊断；项目缓存仍跟随 do 文件 |
 
@@ -491,7 +522,7 @@ python -m venv .venv
 - Stata Automation COM registered with `/Register`.
 - Python 3.10–3.13.
 
-The package does not include Stata or a Stata license. It does not currently provide macOS/Linux, PyStata, CLI, or batch backends.
+The package does not include Stata or a Stata license, and does not provide macOS/Linux or PyStata backends. GUI mode requires COM registration. Optional independent hidden batch tasks run on Windows with an explicit `STATA_EXE` and do not require COM.
 
 ## Installation
 
@@ -700,7 +731,8 @@ The automatic response includes at most the last 200,000 characters by default. 
 | Tool | Purpose |
 |---|---|
 | `stata_run` | Execute a complete code block in the recent session and return its latest run log |
-| `stata_run_dofile` | Run an original do-file in a session and return its latest run log |
+| `stata_run_dofile` | Default: run in a GUI session and return its log; `batch_hidden`: submit an independent hidden task |
+| `stata_task` | List, inspect status/logs, or explicitly stop a hidden task without touching GUI sessions |
 | `stata_session` | List, inspect, destroy, or select the recent session |
 | `stata_write_dofile` | Write a do-file |
 | `stata_read_dofile` | Read a do-file |
@@ -712,7 +744,30 @@ The automatic response includes at most the last 200,000 characters by default. 
 | `stata_get_data_schema` | Return schema, missing summary, and sample through a separate log |
 | `stata_status` | Show COM, in-memory session, and registry status |
 
-`log_mode` remains accepted by `stata_run_dofile` for old clients, but version 1.1 always replaces the latest session run log.
+`log_mode` remains accepted for old clients. GUI calls always replace the latest session run log. Hidden batch calls ignore `role` and `log_mode`: after a new same-group task starts and is successfully registered, the server cleans up old, conclusively finished task artifacts so that the latest run is retained.
+
+### Optional hidden batch tasks
+
+Set the MCP server's `STATA_EXE` environment variable to the installed executable, for example `D:/stata18/StataMP-64.exe`, and restart the MCP server. Existing calls still default to `execution_mode="gui"`.
+
+```text
+stata_run_dofile(path="D:/project/analysis.do", execution_mode="batch_hidden", session_id="overnight")
+stata_task(action="status", task_id="returned-task-id")
+stata_task(action="list")
+stata_task(action="stop", task_id="task-to-stop-explicitly")
+```
+
+- Submission returns immediately with a task ID. Query that task rather than resubmitting while it runs. An active task in the same project/group is returned instead of launching a duplicate; without `session_id`, the source do-file path is the group.
+- Windows `/e` avoids the completion confirmation dialog, while Windows startup settings request a hidden window. Dialogs, windows, and external programs opened by user scripts are not guaranteed to remain hidden. See the [official Stata batch FAQ](https://www.stata.com/support/faqs/windows/batch-mode/).
+- Batch tasks do not inherit GUI data, macros, matrices, or estimates, and never change the recent GUI. Save data/results in the do-file: GUI command/result tools cannot access an exited batch process's memory.
+- The original do-file is unchanged; its directory is the working directory. Runs still use unique `.stata-mcp/cache/tasks/<task_id>/` directories to prevent old tasks from reading new output. After a new same-group run starts and its PID is registered, logs, wrappers, and completion records of old `succeeded`, `failed`, and `stopped` tasks are cleaned up. Without `session_id`, the source do-file path defines the group.
+- Other groups, active tasks, and `unknown` tasks are protected. Invalid submissions and launch failures preserve old results. Cleanup failures produce `cleanup_warnings`, not a false deletion claim. Cleanup never recursively deletes directories or removes additional user data/result files.
+- Registry `tasks` remain separate from GUI `sessions`. Historical status metadata stays available: querying an old task reports that its artifacts were replaced, never the new task's log. Save permanent results explicitly from the source do-file.
+- States are `running`, `stopping`, `succeeded`, `failed`, `stopped`, and `unknown`. Success requires normal process exit plus a valid successful completion record; missing finalization or early exit may yield `unknown`.
+- Waiting or disconnecting does not terminate tasks. Explicit `stop` targets only a child process owned by this service, never a GUI or an arbitrary Stata PID. Stopping does not roll back output files.
+- After a service restart, supply `project_path="D:/project"` to find historical tasks. Unverifiable running processes become `unknown` and cannot be stopped by a persisted PID. Same-group submissions return that unknown task without launching another process. Manually confirm that the old task has ended before submitting under a new `session_id`; the server never automatically reruns it.
+- This is not a filesystem sandbox: parallel scripts can still overwrite the same output files. Use distinct output paths. Read the full log with `stata_read_log(path="returned-log-path")`.
+
 
 ## Comparison
 
@@ -726,14 +781,14 @@ The automatic response includes at most the last 200,000 characters by default. 
 | Multi-session | Multiple COM GUI sessions | See upstream implementation | Multiple worker processes |
 | Primary fit | Visible, reviewable, human-in-the-loop Stata | Automation and batch workflows | Headless persistent IDE integration |
 
-The differentiator is **visible GUI + manual takeover + automatic real-log return**. Choose a CLI/PyStata project when a server, headless, or cross-platform workflow matters more.
+The differentiator remains **visible GUI + manual takeover + automatic real-log return**, with optional Windows hidden batch tasks. Choose a project supporting the required platform for Linux server or cross-platform workflows.
 
 ## Environment variables
 
 | Variable | Default | Purpose |
 |---|---|---|
 | `STATA_COM_PROG_ID` | `stata.StataOLEApp` | Override the registered COM ProgID |
-| `STATA_EXE` | unset | Explicitly prelaunch a non-standard Stata executable; MCP tracks one live prelaunched process and relaunches it after exit, while Automation sessions are still created through the COM ProgID |
+| `STATA_EXE` | unset | Required Stata executable path for hidden batch tasks; also retains the optional GUI prelaunch behavior, with GUI sessions still established through COM |
 | `STATA_MCP_MAX_OUTPUT_CHARS` | `200000` | Maximum log characters returned automatically |
 | `STATA_MCP_DIR` | package root | Status diagnostics only |
 

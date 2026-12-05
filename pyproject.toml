@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "stata-gui-mcp"
-version = "1.1.0"
-description = "Control the Stata GUI through MCP on Windows"
+version = "1.2.0"
+description = "Control the Stata GUI or independent hidden batch tasks through MCP on Windows"
 readme = "README.md"
 requires-python = ">=3.10"
 license = "MIT"

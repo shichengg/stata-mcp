@@ -4,8 +4,9 @@ import stata_mcp
 from stata_mcp import server
 
 
-def test_release_version_is_1_1_0():
-    assert stata_mcp.__version__ == "1.1.0"
+def test_release_version_is_1_2_0():
+    """确认本次发行版本为 1.2.0。"""
+    assert stata_mcp.__version__ == "1.2.0"
 
 
 def test_main_is_sync_and_serve_is_async():
